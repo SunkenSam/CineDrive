@@ -1,0 +1,8 @@
+{
+  "name": "CineDrive",
+  "description": "Personal Google Drive media library for movies, TV shows, and anime with offline metadata and direct external player streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

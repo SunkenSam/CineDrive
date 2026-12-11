@@ -1,0 +1,338 @@
+Drive Media Library Web App: Detailed Build Plan
+
+A static web app that turns one shared Google Drive folder into a movie, TV and anime library with posters and metadata, and hands playback to the video players installed on your device.
+
+1. Goals and rules
+
+- Only what you own shows up. The library is built from files found in your Drive folder. No Discover tab, no TMDB or AniList catalog browsing, no titles you do not have. If a file disappears from Drive, its title disappears from the grids after the next scan.
+- Original quality. The app never converts or re-encodes anything. It gives the raw Drive file to an external player (VLC, MX Player, Kodi, mpv and others), so every codec the player supports works, including DTS-HD MA.
+- Your own credentials. Your Google Cloud project and your OAuth client for the Drive API v3. No third-party server, no backend, no proxy.
+- One playback path. On Play, the app builds a Drive stream link and shows the list of installed players. No alternative pipelines.
+- Free. Drive API, TMDB API, AniList API and GitHub Pages hosting cost nothing for personal use.
+- Devices. Primary target is an Android tablet in Chrome, installed as a PWA. It must also work on a phone and on desktop.
+
+2. Architecture
+
+Everything runs in the browser. Data flow:
+
+1. Sign in with Google Identity Services (token flow) using your client ID.
+2. Scan the chosen Drive folder tree with Drive API v3 and store the file index in IndexedDB.
+3. Parse each file path into kind, title, year, season, episode and quality tags.
+4. Match each parsed title against TMDB (movies, TV) or AniList (anime) and store the metadata and image paths.
+5. Render the screens from IndexedDB only. The UI never waits on the network once a library exists.
+6. Play builds a stream link with a fresh token and opens the Android player chooser.
+
+Modules: auth, drive client, scanner, classifier, filename parser, matcher (TMDB and AniList clients, scoring), database, search index, playback (intent builder), UI, PWA shell.
+
+3. Stack and project layout
+
+| Concern | Choice | Why |
+| Build | Vite + TypeScript | Fast, static output for GitHub Pages |
+| UI | React 18 + Tailwind CSS | Quick to build the dark card layout from your screenshots |
+| Routing | React Router in hash mode | GitHub Pages has no server-side route fallback |
+| Storage | Dexie (IndexedDB) | Structured queries on thousands of items, works offline |
+| State | Zustand | Small global state: auth, scan progress, filters |
+| Search | MiniSearch | Local full-text search over titles and cast |
+| Long lists | @tanstack/react-virtual | Smooth grids at 5,000+ cards |
+| PWA | vite-plugin-pwa (Workbox) | Install on the tablet, cached app shell |
+| Tests | Vitest | Parser and matcher tables |
+
+src/
+  auth/        gis.ts  tokenStore.ts
+  drive/       client.ts  scanner.ts  types.ts
+  parse/       classify.ts  filename.ts  tokens.ts  anime.ts
+  match/       normalize.ts  score.ts  tmdb.ts  anilist.ts  matcher.ts
+  db/          schema.ts  queries.ts
+  play/        intent.ts  players.ts  playlist.ts
+  ui/          Sidebar  PosterCard  Grid  FilterSheet  DetailHero
+               EpisodePanel  PlaySheet  ScanProgress  Toast
+  pages/       Setup Home Search Movies Tv Anime Title
+               Favorites Watchlist Settings NeedsMatch
+  state/       stores.ts
+public/        manifest.webmanifest  icons/
+
+4. Google Cloud setup (one time)
+
+1. Create a project in Google Cloud Console and enable Google Drive API.
+2. Configure the OAuth consent screen: app name, your email, scope https://www.googleapis.com/auth/drive.readonly.
+3. Create OAuth client ID, type Web application. Add authorized JavaScript origins: your hosted origin (for example https://yourname.github.io, scheme and host only, no path) and http://localhost:5173 for development.
+4. Keep the project in Testing mode while developing, with all your accounts added as test users. Testing mode makes Google ask you to re-approve about every 7 days.
+5. When stable, publish the project to production. It stays unverified, so you click through a warning once, and the weekly re-approval stops.
+6. The app needs only the client ID. The client secret is not used by the browser token flow. If you ever add a refresh-token flow, the secret would be entered in the Setup screen at runtime and never placed in the code or repository.
+
+5. Authentication
+
+- Load https://accounts.google.com/gsi/client and call google.accounts.oauth2.initTokenClient with your client ID, the readonly scope and a callback.
+- requestAccessToken() opens Google's sign-in popup. It must be triggered by a tap (popup blockers). Later calls with prompt: '' renew silently when Google still has your session and consent.
+- The response gives access_token and expires_in (about 3600 seconds). Store the token and its expiry timestamp in sessionStorage so a page reload inside the hour does not prompt again. Never write tokens to IndexedDB or localStorage.
+- ensureToken(minLifetimeSeconds) returns the current token if it has enough life left, otherwise requests a new one. The scanner uses a 5 minute minimum. Play uses 35 minutes (see section 11).
+- Any Drive call that returns 401 triggers one renewal and one retry.
+- Sign out calls google.accounts.oauth2.revoke(token) and clears session data.
+- Several accounts: the app reads as the one account you sign in with. Files that your other accounts put in the shared folder appear as long as the signed-in account can see them.
+
+6. Scanning the Drive folder
+
+Choosing the root folder (Setup step): list folders shared with you using q=sharedWithMe = true and mimeType = 'application/vnd.google-apps.folder', plus a text box that accepts a folder link and extracts the ID from /folders/<id>. Save rootFolderId.
+
+Listing: for each folder call
+
+GET /drive/v3/files?q='<folderId>' in parents and trashed=false&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files(id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,parents,shortcutDetails(targetId,targetMimeType),videoMediaMetadata(width,height,durationMillis))
+
+- Follow nextPageToken until empty.
+- Walk breadth first with a queue and 6 concurrent requests. Each folder found goes into the queue with its path (for example Anime/Frieren/Season 01).
+- Shortcuts (application/vnd.google-apps.shortcut) are resolved to targetId. Folder shortcuts are queued, video shortcuts are indexed under the target ID.
+- videoMediaMetadata is filled in by Google after processing, so fresh uploads may lack it. Treat it as optional.
+- Keep video files (mkv mp4 m4v avi mov ts m2ts webm wmv flv mpg mpeg) and subtitle files (srt ass ssa vtt sub) for later use. Ignore everything else.
+- Skip folders named Sample, Samples, Extras, Featurettes, Trailers, Behind The Scenes, and files whose name contains NCOP, NCED, creditless or sample.
+
+Diffing on re-scan: compare modifiedTime and size per file ID. New files are parsed and matched, changed files are re-parsed, and files not seen this time are deleted. A title with no remaining files is removed.
+
+When it runs: on first setup, on a manual Rescan button, and automatically on app open if the last scan is older than 24 hours.
+
+Progress UI: a bar with stages: Listing folders (N folders, M files), Parsing, Matching (x of y), Done. It can be cancelled. The queue is saved so an interrupted scan resumes.
+
+Rate limits: on 403 with rateLimitExceeded or userRateLimitExceeded, or on 429, retry with exponential backoff and jitter (1, 2, 4, 8, 16 seconds, 5 tries).
+
+7. Filename and folder parsing
+
+Classification order:
+
+1. Top-level folder name: movies|films is movie, tv|series|shows is TV, anime is anime.
+2. Otherwise a SxxExx pattern means TV.
+3. A leading [Group] plus  - 05 numbering means anime.
+4. Otherwise a year in the name means movie.
+5. Anything left is unclassified and goes to the Needs Match list.
+
+Cleaning: replace . and _ with spaces, drop bracketed hashes like [A1B2C3D4], cut the title at the first year or quality token.
+
+Tags extracted (case-insensitive):
+
+| Tag | Examples |
+| Resolution | 2160p 4k 1080p 720p 480p |
+| Source | BluRay BDRip REMUX WEB-DL WEBRip HDTV DVDRip |
+| Video | x264 x265 HEVC H.264 AV1 10bit |
+| Audio | DTS-HD MA, DTS-HD, DTS, TrueHD, Atmos, EAC3, DDP5.1, AC3, AAC, FLAC, Opus |
+| HDR | HDR10, HDR10+, Dolby Vision, DV, HLG |
+| Release group | trailing -GROUP or leading [Group] |
+
+Movies: title and year from Title (2019) or Title.2019.1080p.... The year is the strongest signal for matching. Parent folder name is used when the file name is poor.
+
+TV patterns, tried in order:
+
+- S(\d{1,2})E(\d{1,3})(?:-?E(\d{1,3}))? (multi-episode files keep an end episode)
+- (\d{1,2})x(\d{2})
+- Season (\d+) or S(\d+) in a parent folder, plus Episode (\d+), E(\d+) or  - (\d{2,3}) in the file name
+- Date episodes 2021.03.14 for talk shows (matched by air date)
+
+Anime specifics:
+
+- Pattern [SubGroup] Title - 05 [1080p][HEVC].mkv, also Title - 05v2 (v2 is a re-release, same episode).
+- Season words: 2nd Season, Season 2, S2, Part 2, Final Season, Cour 2.
+- Absolute numbering (for example episode 1181 of a long runner) is kept as absoluteEpisode and converted later.
+- Tags OVA, OAD, Special, SP, Movie mark specials. Specials go to a Specials group.
+
+Duplicates: two files that parse to the same movie or the same episode become one item with several versions. The Play sheet lets you pick the version.
+
+Output of the parser per file: { kind, title, year, season, episode, episodeEnd, absoluteEpisode, isSpecial, tags: { resolution, source, video, audio[], hdr }, group, confidence }.
+
+8. Metadata matching
+
+Normalization: lowercase, strip diacritics and punctuation, collapse spaces, drop leading articles, turn & into and.
+
+Scoring a candidate:
+
+- Title similarity 0 to 1 (Dice coefficient on word sets, checked against the original title and alternate titles too).
+- Year: +0.25 for an exact match, +0.10 if off by one, -0.2 if off by more than one.
+- Kind match (movie vs TV): required.
+- Popularity as a tiebreaker only.
+- Score 0.80 or higher: accepted automatically. 0.60 to 0.80: accepted but flagged low confidence. Below 0.60: goes to Needs Match.
+
+Query variants tried in order: full cleaned title with year, title without year, title before a colon or dash, then the folder name.
+
+Movies and TV (TMDB):
+
+- Auth with your v4 read access token (Bearer) or v3 key, entered in Setup and stored in IndexedDB.
+- search/movie?query=&year= and search/tv?query=&first_air_date_year=.
+- Details: movie/{id}?append_to_response=credits,videos,release_dates,recommendations and tv/{id}?append_to_response=aggregate_credits,videos,content_ratings,recommendations.
+- Episodes: tv/{id}/season/{n} for each season you own (names, overviews, air dates, runtimes, stills).
+- Images from the base URL returned by /configuration: posters w342 (grid) and w500 (detail), backdrops w1280, stills w300, cast photos w185.
+- The app must show the TMDB attribution notice and logo (Settings and About).
+
+Anime (AniList GraphQL, no key):
+
+- POST https://graphql.anilist.co with Media(search:, type: ANIME) returning id, title{romaji english native}, synonyms, coverImage{extraLarge color}, bannerImage, format, episodes, season, seasonYear, status, description, genres, meanScore, relations{edges{relationType node{id format title{romaji}}}}.
+- AniList treats every season as its own entry. To map Title S2, find the season 1 entry, then follow SEQUEL relations through entries with format TV. Season N is the Nth entry in that chain. Movies, OVAs and specials are skipped in the chain.
+- Group the entries so the library shows one series with several seasons.
+- Episode titles and stills for anime come from the matching TMDB TV entry when one is found. Otherwise the episode list shows Episode N with no still.
+- Absolute numbers (such as 1181) convert to season and episode by adding up TMDB season episode counts, excluding season 0.
+- Respect AniList's limits (about 90 requests per minute, sometimes lower). Send at most one request per second and cache.
+
+Caching: store raw responses with a fetch timestamp. TTL is 30 days for details and 7 days for anime status. Refresh in the background.
+
+Manual fix: the Needs Match screen and a Wrong match button on every detail page open a search over TMDB or AniList. Picking a result saves an override keyed by the normalized parsed title and year (or the folder path) and re-links every item sharing that key.
+
+9. Data model (IndexedDB tables)
+
+| Table | Key | Main fields |
+| files | Drive file id | name, path, parentId, mime, size, md5, createdTime, modifiedTime, width, height, durationMs, lastSeenScan |
+| items | generated | titleId, season, episode, episodeEnd, absoluteEpisode, isSpecial, fileIds[], versions[] (fileId, resolution, source, video, audio[], hdr, size), matchStatus |
+| titles | m:tmdb:ID, t:tmdb:ID, a:anilist:ID | kind, name, originalName, year, overview, genres[], rating, votes, certification, runtimeMin, poster, backdrop, seasonCount, tmdbId, anilistId, addedAt |
+| episodesMeta | titleId + season + episode | name, overview, airDate, runtime, still |
+| people | titleId + order | name, character, profilePath |
+| videos | titleId + key | YouTube key, name, type |
+| overrides | key | titleId or externalId, createdAt |
+| userState | titleId (and itemId for episodes) | favorite, watchlist, watched, lastPlayedAt, playCount |
+| settings | key | clientId, rootFolderId, tmdbToken, preferredPlayer, lastScanAt, theme |
+| cache | url key | json, fetchedAt |
+
+titles.addedAt is the newest file createdTime among the title's items, which drives Recently added.
+
+10. Screens
+
+Look (approximate, from your screenshots): near-black navy background, translucent dark surfaces with a thin light border, white text with grey secondary text, amber accent for the active tab dot, the active sidebar item and the play icon. Inter or a similar sans font. Posters are 2:3 with 12 to 16 px rounded corners. The grid is repeat(auto-fill, minmax(150px, 1fr)) with 16 to 20 px gaps, giving about 7 columns on a wide tablet.
+
+Shell: a slim icon rail on the left (tablet and desktop), a bottom bar on phones. Items: Home, Search, Movies, TV Shows, Anime, Favorites, New (recently added), Watchlist, then Rescan status and Settings at the bottom.
+
+Grid screens (Movies, TV Shows, Anime):
+
+- Large page title and a subtitle like Movies, 142 titles (counts come from your library).
+- Sort tabs as a pill group: Recently added, A-Z, Year (newest), Year (oldest), Rating, Most episodes. The active tab has an amber dot.
+- Filters button opens a sheet: genre (multi), year range, resolution (4K, 1080p, 720p, SD), audio (DTS-HD MA, TrueHD, Atmos, other), video codec, minimum rating, unwatched only, favorites only. Options only list values that exist in your library.
+- Card: poster, top-left chip (for example 24 eps, S2, 4K, or NEW for items added in the last 7 days), a progress bar for partly watched series, title and year underneath on hover or long-press.
+- Tap opens the detail page. Long-press opens a menu: Play, Favorite, Watchlist, Mark watched, Wrong match.
+
+Detail page (movie and series):
+
+- Blurred backdrop fading into the background. Back link top left.
+- Large title. Meta row: year, Series or Movie, runtime per episode, season count, star rating with vote count, certification badge. Genre chips below.
+- Overview text.
+- Buttons: Play (white, primary), Save (adds to Watchlist), Mark all watched, and a star button for Favorite.
+- Tabs: Episodes, Cast, Trailers, More like this, Details. Movies skip Episodes and show Versions instead.
+- Episodes: left column lists only seasons you own, with large numbers, episode count and year. The right panel shows the selected episode's still, S01 . E01, title, air date, runtime, overview and a Play E1 pill. Episodes you do not have are not listed. Episodes show a check when watched.
+- Cast: circular photos with name and role (top 20).
+- Trailers: YouTube thumbnails that open the video in a new tab.
+- More like this: TMDB or AniList recommendations filtered to titles that are in your library. If none, the tab is hidden.
+- Details: original title, status, first air date, networks or studios, countries, languages, total size on Drive, and a file list (name, size, resolution, codecs).
+
+Home:
+
+- Hero banner of a recently added title with Play.
+- Rows: Continue watching (next unwatched episode of series you started), Recently added, Favorites, Watchlist, plus a Surprise me button that opens a random unwatched title.
+
+Search: a field with a 150 ms debounce over title, original title and cast names. Results are grouped under Movies, TV and Anime. Library only.
+
+Favorites and Watchlist: simple grids of the saved titles with the same cards.
+
+Settings: account and sign out, root folder, Rescan, preferred player, TMDB token, theme, Needs Match list, export and import backup (JSON of userState and overrides), clear cache, About with TMDB and AniList attribution.
+
+Needs Match: groups of unmatched or low-confidence files showing sample file names, a search box over TMDB or AniList, and a Pick button.
+
+Setup (first run): Step 1 paste client ID (must end in .apps.googleusercontent.com). Step 2 Sign in with Google. Step 3 choose the folder. Step 4 paste the TMDB token (tested against /configuration). Step 5 start the first scan.
+
+States: every screen has skeleton loading, an empty state with a clear action, and an error state with a Retry button. Everything is keyboard and screen-reader reachable, and focus is visible (useful with a keyboard or remote).
+
+11. Playback (single path)
+
+1. Tapping Play (or Play E3) picks the item. If it has several versions, the Play sheet first asks which one (sorted by resolution, with codec and size badges). The last choice is remembered.
+2. The app calls ensureToken(35 minutes). If the stored token has less than that left, it requests a new one on that tap. A new token is good for about an hour.
+3. The stream URL is https://www.googleapis.com/drive/v3/files/<fileId>?alt=media&supportsAllDrives=true&access_token=<token>. Phase 0 must prove that Drive accepts this. If it does not, Phase 0 also tests sending an Authorization header through the player's intent.
+4. The Play sheet lists players: Choose app (system chooser), VLC, MX Player, Kodi, mpv, Just Player, plus Copy link.
+5. On Android Chrome the app opens an intent link:
+
+function buildIntent(url: string, title: string, pkg?: string) {
+  const u = new URL(url);
+  return `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=https;` +
+    `action=android.intent.action.VIEW;type=video/*;` +
+    (pkg ? `package=${pkg};` : '') +
+    `S.title=${encodeURIComponent(title)};end`;
+}
+
+Without a package, Android shows its own list of apps that can play video from a web address. With a package, it opens that player directly. Package names: VLC org.videolan.vlc, MX Player com.mxtech.videoplayer.ad (free) or .pro, Kodi org.xbmc.kodi, mpv is.xyz.mpv, Just Player com.brouken.player. 6. If no app can handle the intent, show a message: install VLC, with a Copy link button. 7. Series Play starts at the next unwatched episode. A Playlist button downloads an .m3u file (#EXTM3U, one #EXTINF plus URL per episode) for players that accept playlists. Links inside have the same one hour life. 8. Token lifetime limit: the link works for about an hour from the tap. Long films can fail when you seek or the player reconnects after that point. This is a known limit of the design and Phase 0 measures it. 9. Download quota: Drive can refuse a very popular file with a quota message. The app shows the reason and suggests trying later. If a 403 mentions an abuse flag, there is no override in the app. 10. DTS-HD MA: depends on the player. VLC decodes it in software. MX Player has historically needed a separate codec pack.
+
+12. Watched, favorites and continue watching
+
+- External players do not report progress, so there is no resume position.
+- Tapping Play records lastPlayedAt. When you return to the app (visibilitychange event), a toast asks Mark E3 as watched? with Yes and No.
+- Mark all watched, per-season mark and per-episode toggles exist on the detail page.
+- Continue watching shows the next unwatched episode of any series with at least one watched or played episode.
+- Favorites and Watchlist are separate flags. Backup JSON includes all of this.
+
+13. PWA and hosting
+
+- Manifest: name, short name, 192 and 512 icons (plus maskable), display: standalone, dark theme color.
+- Service worker caches the app shell. TMDB and AniList images use a cache-first runtime cache (cap about 600 entries, 30 days). Drive requests are never cached.
+- Deploy with a GitHub Actions workflow to GitHub Pages. Set Vite base to the repository path.
+- The library works offline for browsing because it lives in IndexedDB. Only Play, rescan and fresh metadata need the network.
+- Whether intent links work from the installed PWA window is tested in Phase 0.
+
+14. Performance
+
+- Virtualized grids and lazy images with fixed aspect ratio to avoid layout jumps.
+- Bulk IndexedDB writes in single transactions, in batches of about 500.
+- Matching runs 4 to 8 TMDB requests at a time and 1 AniList request per second.
+- Parsing is pure code and can run in a Web Worker for large libraries.
+- Targets: first library render under 1 second from cache, grid scroll at 60 fps on the tablet, a 5,000 file scan listing in a few minutes.
+
+15. Security and privacy
+
+- Read-only Drive scope. The app cannot change or delete anything.
+- Tokens stay in sessionStorage only. The client ID and TMDB token are stored in your browser. The client secret is not needed.
+- Nothing is committed to the repository except code. A .gitignore covers any .env used in development.
+- The hosted site is public code, but it works only with credentials you enter in your own browser.
+- A Content-Security-Policy meta tag limits connections to Google, TMDB, AniList and image hosts.
+- Stream links contain a token. They are not logged by the app. You can revoke access any time in your Google Account permissions page.
+
+16. Error handling
+
+| Situation | Behavior |
+| 401 from Drive | Renew token once, retry, otherwise show Sign in again |
+| 403 rate limit, 429 | Backoff with jitter, then show Try again later |
+| 403 download quota | Explain, suggest waiting, keep the library usable |
+| 404 file missing | Offer a rescan |
+| Offline | Browse from cache, disable Play and Rescan with a notice |
+| TMDB or AniList down | Use cached data, mark pending matches, retry later |
+| No player installed | Message with a Copy link button |
+| Unparseable name | Needs Match list with the file path |
+| Scan interrupted | Resume from the saved queue |
+
+17. Testing and Phase 0 spikes
+
+Unit tests (Vitest): a table of at least 100 of your real file and folder names with the expected parse, plus matcher tests with saved TMDB and AniList responses. Device tests on your tablet with VLC, MX Player and Kodi installed.
+
+Phase 0 spikes and pass criteria:
+
+| Spike | What to do | Pass when |
+| S1 Sign-in and listing | Sign in with your client ID, list the folder | Files appear with size and videoMediaMetadata |
+| S2 Stream URL | Open a 4 to 8 GB MKV with DTS-HD MA via the URL in VLC | Starts within about 5 seconds, seeking to the middle and the end works |
+| S3 Header option | Only if S2 fails: try an Authorization header through the intent in MX Player | Playback starts and seeks |
+| S4 Chooser | Open the intent without a package in Chrome and in the installed PWA | System chooser lists your players and VLC plays |
+| S5 Token lifetime | Start a film over 2 hours and watch what happens at 60 minutes, including a seek after | Behavior is known and acceptable |
+| S6 Parser | Run 100 real names | At least 95% parse correctly |
+| S7 Anime seasons | Match 5 multi-season anime through AniList relations | Season mapping correct for at least 4 |
+
+If both S2 and S3 fail, direct playback is not possible without an intermediate service. I will tell you before building anything else.
+
+18. Build phases and deliverables
+
+- Phase 0 (spikes): minimal test page for S1 to S5, parser test table for S6, AniList script for S7. Deliverable: pass or fail report.
+- Phase 1 (core library): setup flow, auth, scanner with progress, classifier and parser, TMDB matching, IndexedDB schema, Movies and TV grids with sort and filters, detail pages with Episodes, Cast, Details.
+- Phase 2 (playback and user state): Play sheet, intent builder, version picker, playlists, watched prompts, favorites, watchlist, Continue watching, Home, Search.
+- Phase 3 (anime, fixes, install): AniList matching and season chains, absolute numbering, Needs Match and Wrong match tools, trailers, More like this, PWA, backup and restore.
+- Phase 4 (polish): skeletons, empty and error states, accessibility, performance tuning, attribution pages, deployment workflow.
+
+19. Risks
+
+- Drive may reject token-in-URL streaming (Phase 0 decides).
+- One hour token life can interrupt long films.
+- Anime season mapping is heuristic and will need manual fixes for some series.
+- Per-file Drive download quotas on very popular files.
+- Google's unverified-app warning and weekly re-approval in Testing mode.
+- Intent links may behave differently in the installed PWA than in Chrome.
+- Poor file names will land in Needs Match more often.
+
+20. What I need from you
+
+1. Examples of your folder tree (two or three levels) and at least 30 file names, including anime and multi-season shows.
+2. Your tablet model, Android version, and which players are installed.
+3. A TMDB account with a read access token (free, from your TMDB account settings).
+4. Whether you will host on GitHub Pages or somewhere else.
